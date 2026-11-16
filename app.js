@@ -82,13 +82,30 @@ authForm.addEventListener('submit', async (e) => {
         authSubmit.disabled = false;
         return;
       }
-      // 1) 계정 생성
+
+      // 1) 닉네임 중복 선체크 (계정 생성 전 — 유령 계정 방지)
+      const { data: available, error: availErr } =
+        await supabase.rpc('nickname_available', { p_nickname: nick });
+      if (availErr) { setAuthMsg(mapError(availErr), 'error'); authSubmit.disabled = false; return; }
+      if (available !== true) {
+        setAuthMsg('이미 사용 중인 닉네임입니다. 다른 닉네임을 선택해 주세요.', 'error');
+        authSubmit.disabled = false;
+        return;
+      }
+
+      // 2) 계정 생성
       const { data, error } = await supabase.auth.signUp({ email, password });
       if (error) throw error;
 
-      // Confirm email 을 꺼둔 개발 설정에서는 즉시 세션이 생긴다.
-      // 혹시 세션이 없으면(이메일 확인 필요 설정) 명시적으로 로그인 시도.
-      if (!data.session) {
+      // 3) 세션 확정: signUp 이 돌려준 세션을 명시 적용해 JWT 가 즉시 붙게 한다.
+      //    (이게 없으면 바로 뒤의 RPC 가 미인증 상태로 나가 닉네임이 안 들어감.)
+      if (data.session) {
+        await supabase.auth.setSession({
+          access_token: data.session.access_token,
+          refresh_token: data.session.refresh_token,
+        });
+      } else {
+        // Confirm email 이 켜진 설정: 명시적으로 로그인 시도
         const { error: signInErr } =
           await supabase.auth.signInWithPassword({ email, password });
         if (signInErr) {
@@ -97,13 +114,19 @@ authForm.addEventListener('submit', async (e) => {
           return;
         }
       }
-      // 2) 닉네임 설정 (서버가 중복/형식 최종 판정)
+
+      // 4) 닉네임 설정 (UNIQUE + set_nickname 이 최종 방어선 — 동시 가입 레이스 대비)
       const { error: nickErr } = await supabase.rpc('set_nickname', { p_nickname: nick });
       if (nickErr) {
-        // 닉네임 중복 등: 계정은 만들어졌으나 닉네임 미설정 상태.
-        setAuthMsg(mapError(nickErr), 'error');
-        // 로그인 상태이므로 아래 onAuthStateChange 가 앱 화면으로 전환 후
-        // 닉네임 변경을 유도한다.
+        // 선체크를 통과했는데 여기서 실패 = 극히 드문 동시 가입 레이스.
+        setAuthMsg(mapError(nickErr) + ' "닉네임 변경"으로 다시 설정해 주세요.', 'error');
+        // 계정/세션은 있으므로 onAuthStateChange 가 앱 화면으로 전환하고
+        // loadProfile 이 닉네임 미설정 안내를 띄운다.
+      } else {
+        // 성공: 화면을 바로 확정 (onAuthStateChange 가 먼저 떠서 닉네임 미설정이
+        // 잠깐 보이는 것을 막기 위해 프로필을 한 번 더 로드).
+        await loadProfile();
+        setAppMsg('');
       }
     } else {
       // 로그인

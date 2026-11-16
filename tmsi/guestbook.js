@@ -5,7 +5,7 @@
 //  - Realtime: 다른 사람 INSERT 시 목록 맨 위에 자동 추가
 //  - 렌더링은 textContent 로 XSS 방어
 // =============================================================
-import { supabase } from './rps/supabase-client.js';
+import { supabase } from '../supabase-client.js';
 
 const form  = document.getElementById('guestbookForm');
 const list  = document.getElementById('guestbookList');
