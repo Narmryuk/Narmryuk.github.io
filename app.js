@@ -349,6 +349,9 @@ const countdownEl = $('countdown');
 const choicesWrap = $('choices');
 const playMsg  = $('playMsg');
 const rematchBtn = $('rematchBtn');
+const roundLabel = $('roundLabel');
+const scoreMeEl  = $('scoreMe');
+const scoreOppEl = $('scoreOpp');
 
 let gameChannel = null;     // game:{id} private 채널
 let gameRow = null;         // 현재 게임 행 { id, player1, player2, deadline, ... }
@@ -356,6 +359,16 @@ let myChoice = null;        // 내가 낸 선택 (로컬)
 let countdownTimer = null;  // 카운트다운 인터벌
 let resolveFallback = null; // 마감 후 결과 폴백 재조회 타이머
 let gameFinished = false;
+let amP1 = false;           // 내가 player1 인지 (스코어 매핑용)
+
+// 매치 스코어를 내 관점(me:opp)으로 변환해 표시
+function renderScore(p1w, p2w, roundNo) {
+  const meW  = amP1 ? p1w : p2w;
+  const oppW = amP1 ? p2w : p1w;
+  scoreMeEl.textContent  = meW;
+  scoreOppEl.textContent = oppW;
+  if (roundNo) roundLabel.textContent = roundNo + '라운드';
+}
 
 function setPlayMsg(t, k='') { playMsg.textContent = t; playMsg.className = 'msg' + (k?' '+k:''); }
 
@@ -378,17 +391,21 @@ async function startGame(gameId) {
   // 1) 게임 행 로드 (RLS: 참가자만 조회 가능)
   const { data: g, error } = await supabase
     .from('games')
-    .select('id,player1,player2,status,deadline,result,winner')
+    .select('id,player1,player2,status,deadline,result,winner,match_id,round_no,p1_round_wins,p2_round_wins,match_over')
     .eq('id', gameId)
     .maybeSingle();
   if (error || !g) { setMatchMsg('게임 정보를 불러오지 못했습니다.', 'error'); showGameView('idle'); return; }
   gameRow = g;
+  amP1 = (g.player1 === currentUid);
 
   // 이미 끝난 게임이면 바로 결과로 (새로고침 복구 케이스)
   if (g.status === 'finished' || g.status === 'void') {
     await showResult(g);
     return;
   }
+
+  // 매치 스코어 표시 (라운드 시작 시점의 누적 승수)
+  renderScore(g.p1_round_wins || 0, g.p2_round_wins || 0, g.round_no || 1);
 
   // 2) 상대/내 닉네임 표시
   const oppId = (g.player1 === currentUid) ? g.player2 : g.player1;
@@ -421,8 +438,8 @@ async function startGame(gameId) {
       else if (myChoice) { oppStatus.textContent = '상대 대기 중'; }
       else { oppStatus.textContent = '선택 완료'; oppStatus.classList.add('done'); }
     })
-    .on('broadcast', { event: 'resolved' }, async () => {
-      await finishAndShow();
+    .on('broadcast', { event: 'resolved' }, async (msg) => {
+      await onRoundResolved(msg.payload || {});
     })
     .subscribe((status) => {
       if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
@@ -481,16 +498,37 @@ function startCountdown(deadlineMs) {
   countdownTimer = setInterval(tick, 250);
 }
 
-// resolved 이벤트 누락 대비: 마감 후 DB 를 주기적으로 재조회
+// resolved 이벤트 누락 대비: 마감 후 DB 를 주기적으로 재조회해서 라운드 결과를 복원
 function scheduleResolveFallback() {
   if (resolveFallback) return;
   let tries = 0;
   const poll = async () => {
     tries += 1;
     const { data } = await supabase
-      .from('games').select('status').eq('id', activeGameId).maybeSingle();
+      .from('games')
+      .select('status,result,match_over,p1_round_wins,p2_round_wins,round_no,match_id,player1,player2,winner')
+      .eq('id', activeGameId).maybeSingle();
     if (data && (data.status === 'finished' || data.status === 'void')) {
-      await finishAndShow();
+      // 이벤트 payload 없이 DB 상태로 매치 흐름 복원
+      let nextId = null;
+      if (!data.match_over) {
+        // 다음 라운드 game 조회 (같은 match_id, round_no+1)
+        const { data: nxt } = await supabase
+          .from('games')
+          .select('id')
+          .eq('match_id', data.match_id).eq('round_no', (data.round_no || 1) + 1)
+          .maybeSingle();
+        nextId = nxt && nxt.id;
+      }
+      await onRoundResolved({
+        result: data.result,
+        match_over: data.match_over,
+        p1_wins: data.p1_round_wins,
+        p2_wins: data.p2_round_wins,
+        round_no: data.round_no,
+        next_game_id: nextId,
+        match_winner: data.winner && data.match_over ? data.winner : null,
+      });
       return;
     }
     if (tries < 15) resolveFallback = setTimeout(poll, 1500);
@@ -518,7 +556,7 @@ choicesWrap.querySelectorAll('.choice').forEach(btn => {
     }
     if (data === 'too_late')        { setPlayMsg('시간이 초과되었습니다.', 'error'); }
     else if (data === 'already_submitted') { setPlayMsg('이미 선택했습니다.'); }
-    else if (data === 'game_closed'){ setPlayMsg('게임이 종료되었습니다.'); await finishAndShow(); }
+    else if (data === 'game_closed'){ setPlayMsg('라운드가 종료되었습니다.'); scheduleResolveFallback(); }
     else { setPlayMsg('선택 완료! 상대를 기다리는 중...'); meStatus.textContent='선택 완료'; meStatus.classList.add('done'); }
   });
 });
@@ -540,53 +578,109 @@ function disableChoices() {
   choicesWrap.querySelectorAll('.choice').forEach(b => { b.disabled = true; });
 }
 
-// 결과 확정 → 화면 표시
-async function finishAndShow() {
-  if (gameFinished) return;
-  gameFinished = true;
+// 라운드 결과 처리 (3판 2선승)
+//  payload: { result, match_over, p1_wins, p2_wins, round_no, next_game_id, match_winner }
+let roundHandling = false;
+async function onRoundResolved(payload) {
+  if (roundHandling) return;      // 같은 라운드 중복 처리 방지
+  roundHandling = true;
   clearGameTimers();
-  const { data: g } = await supabase
-    .from('games')
-    .select('id,player1,player2,status,result,winner,deadline')
-    .eq('id', activeGameId).maybeSingle();
-  if (g) await showResult(g);
-  await loadProfile(); // 전적 갱신 반영
+
+  const p1w = payload.p1_wins ?? gameRow?.p1_round_wins ?? 0;
+  const p2w = payload.p2_wins ?? gameRow?.p2_round_wins ?? 0;
+  renderScore(p1w, p2w, payload.round_no);
+
+  // 이번 라운드의 양쪽 선택 공개 (종료 상태라 RLS 통과)
+  const roundGameId = activeGameId;
+  const p1 = gameRow?.player1, p2 = gameRow?.player2;
+  const oppId = amP1 ? p2 : p1;
+  const { data: moves } = await supabase
+    .from('game_moves').select('user_id,choice').eq('game_id', roundGameId);
+  const mv = {}; (moves || []).forEach(m => mv[m.user_id] = m.choice);
+
+  if (payload.match_over) {
+    // 매치 종료 → 결과 화면 + 전적 갱신
+    gameFinished = true;
+    await unsubscribeGameChannel();
+    await showMatchResult({
+      meW: amP1 ? p1w : p2w, oppW: amP1 ? p2w : p1w,
+      mvMe: mv[currentUid], mvOpp: mv[oppId],
+      iWon: payload.match_winner === currentUid,
+      oppId,
+    });
+    await loadProfile();
+    roundHandling = false;
+    return;
+  }
+
+  // 매치 진행 중 → 라운드 결과 잠깐 보여주고 다음 라운드 자동 시작
+  const roundWinMe = (payload.result === 'p1_win' && amP1) || (payload.result === 'p2_win' && !amP1);
+  const roundMsg =
+    payload.result === 'draw' ? '이번 라운드 무승부 — 다시!' :
+    payload.result === 'void' ? '양쪽 미선택 — 다시!' :
+    roundWinMe ? '이번 라운드 승리!' : '이번 라운드 패배';
+  const meEmoji  = mv[currentUid] ? CHOICE_EMOJI[mv[currentUid]] : '✕';
+  const oppEmoji = mv[oppId]      ? CHOICE_EMOJI[mv[oppId]]      : '✕';
+  setPlayMsg(`${roundMsg}  (${meEmoji} vs ${oppEmoji})  ·  다음 라운드로...`);
+  disableChoices();
+
+  const nextId = payload.next_game_id;
+  setTimeout(async () => {
+    roundHandling = false;
+    if (nextId) {
+      activeGameId = nextId;
+      await startGame(nextId);   // 다음 라운드 자동 시작
+    } else {
+      // next_game_id 를 못 받았으면 내 활성 게임 재조회로 복구
+      await checkExistingGame();
+    }
+  }, 2500);
 }
 
-// 결과 화면 렌더 (종료 후엔 RLS 가 상대 move 도 공개)
+// 매치 최종 결과 화면
+async function showMatchResult({ meW, oppW, mvMe, mvOpp, iWon, oppId }) {
+  clearGameTimers();
+  const nicks = await fetchNicknames([currentUid, oppId]);
+  $('rMeName').textContent  = nicks[currentUid] || '나';
+  $('rOppName').textContent = nicks[oppId] || '상대';
+  $('rMePick').textContent  = mvMe ? CHOICE_EMOJI[mvMe] : '✕';
+  $('rOppPick').textContent = mvOpp ? CHOICE_EMOJI[mvOpp] : '✕';
+
+  const banner = $('resultBanner');
+  banner.className = 'result-banner';
+  if (iWon) { banner.textContent = `🎉 매치 승리! (${meW} : ${oppW})`; banner.classList.add('win'); }
+  else      { banner.textContent = `매치 패배 (${meW} : ${oppW})`; banner.classList.add('lose'); }
+  $('resultStreak').innerHTML = streakText();
+  showGameView('result');
+}
+
+// 새로고침 등으로 끝난 게임 복구 시 (단일 라운드 게임 행 기준) 결과 표시
 async function showResult(g) {
   clearGameTimers();
   const oppId = (g.player1 === currentUid) ? g.player2 : g.player1;
   const nicks = await fetchNicknames([g.player1, g.player2]);
   $('rMeName').textContent  = nicks[currentUid] || '나';
   $('rOppName').textContent = nicks[oppId] || '상대';
-
-  // 양쪽 move 조회 (종료 상태이므로 RLS 통과)
   const { data: moves } = await supabase
     .from('game_moves').select('user_id,choice').eq('game_id', g.id);
   const mv = {}; (moves || []).forEach(m => mv[m.user_id] = m.choice);
   $('rMePick').textContent  = mv[currentUid] ? CHOICE_EMOJI[mv[currentUid]] : '✕';
   $('rOppPick').textContent = mv[oppId]      ? CHOICE_EMOJI[mv[oppId]]      : '✕';
 
+  const amP1Local = (g.player1 === currentUid);
+  const meW = amP1Local ? (g.p1_round_wins||0) : (g.p2_round_wins||0);
+  const oppW= amP1Local ? (g.p2_round_wins||0) : (g.p1_round_wins||0);
   const banner = $('resultBanner');
   banner.className = 'result-banner';
-  if (g.status === 'void' || g.result === 'void') {
-    banner.textContent = '무효 게임 (양쪽 미선택)';
-    banner.classList.add('void');
-    $('resultStreak').textContent = '전적에 반영되지 않습니다.';
-  } else if (g.result === 'draw') {
-    banner.textContent = '무승부';
-    banner.classList.add('draw');
-    $('resultStreak').innerHTML = streakText();
-  } else if (g.winner === currentUid) {
-    banner.textContent = '🎉 승리!';
-    banner.classList.add('win');
-    $('resultStreak').innerHTML = streakText();
+  if (g.match_over) {
+    const iWon = g.winner === currentUid;
+    if (iWon) { banner.textContent = `🎉 매치 승리! (${meW} : ${oppW})`; banner.classList.add('win'); }
+    else      { banner.textContent = `매치 패배 (${meW} : ${oppW})`; banner.classList.add('lose'); }
   } else {
-    banner.textContent = '패배';
-    banner.classList.add('lose');
-    $('resultStreak').innerHTML = streakText();
+    banner.textContent = `라운드 종료 (${meW} : ${oppW})`;
+    banner.classList.add('draw');
   }
+  $('resultStreak').innerHTML = streakText();
   showGameView('result');
 }
 
@@ -598,7 +692,7 @@ function streakText() {
 // 다시 매칭
 rematchBtn.addEventListener('click', async () => {
   await unsubscribeGameChannel();
-  activeGameId = null; gameRow = null; myChoice = null; gameFinished = false;
+  activeGameId = null; gameRow = null; myChoice = null; gameFinished = false; roundHandling = false;
   showGameView('idle');
   setMatchMsg('');
 });

@@ -69,6 +69,11 @@ h1.title span{color:var(--accent)}
 @keyframes spin{to{transform:rotate(360deg)}}
 
 /* 게임 진행 */
+.match-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:16px;padding:10px 14px;background:#10131b;border:1px solid var(--line);border-radius:12px;font-size:13px;color:var(--muted)}
+.match-bar #roundLabel{font-weight:700;color:var(--txt)}
+.match-score{font-size:18px;color:var(--muted)}
+.match-score b{color:var(--accent);font-size:22px;font-weight:900}
+.match-mode{font-size:12px}
 .vs{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center;margin-bottom:22px}
 .vs-side{display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center}
 .vs-side small{color:var(--muted);font-size:12px}
@@ -194,6 +199,11 @@ h1.title span{color:var(--accent)}
 
     <!-- (playing) 게임 진행 -->
     <div id="viewPlaying" class="hidden">
+      <div class="match-bar">
+        <span id="roundLabel">1라운드</span>
+        <span class="match-score"><b id="scoreMe">0</b> : <b id="scoreOpp">0</b></span>
+        <span class="match-mode">3판 2선승</span>
+      </div>
       <div class="vs">
         <div class="vs-side">
           <small>나</small>
