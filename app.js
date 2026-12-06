@@ -233,14 +233,17 @@ const viewPlaying = $('viewPlaying');
 const viewResult  = $('viewResult');
 const startMatchBtn  = $('startMatchBtn');
 const cancelMatchBtn = $('cancelMatchBtn');
+const botMatchBtn = $('botMatchBtn');
 const matchMsg  = $('matchMsg');
 const waitMsg   = $('waitMsg');
 const waitTimer = $('waitTimer');
 
 let userChannel = null;     // user:{uid} private 채널
 let waitInterval = null;    // 대기 경과 타이머
+let botOfferTimer = null;   // 봇 버튼 노출 타이머
 let currentUid = null;      // 현재 로그인 사용자 id
 let activeGameId = null;    // 매칭된 게임 id
+const BOT_OFFER_DELAY = 5;  // 초: 이 시간 지나면 봇 버튼 노출
 
 function setMatchMsg(t, k='') { matchMsg.textContent = t; matchMsg.className = 'msg' + (k?' '+k:''); }
 function setWaitMsg(t, k='')  { waitMsg.textContent = t;  waitMsg.className  = 'msg' + (k?' '+k:''); }
@@ -256,10 +259,15 @@ function startWaitTimer() {
   let s = 0;
   waitTimer.textContent = '0초';
   stopWaitTimer();
+  hide(botMatchBtn);
   waitInterval = setInterval(() => { s += 1; waitTimer.textContent = s + '초'; }, 1000);
+  // 일정 시간 상대가 없으면 봇 연습 버튼 노출
+  botOfferTimer = setTimeout(() => { show(botMatchBtn); }, BOT_OFFER_DELAY * 1000);
 }
 function stopWaitTimer() {
   if (waitInterval) { clearInterval(waitInterval); waitInterval = null; }
+  if (botOfferTimer) { clearTimeout(botOfferTimer); botOfferTimer = null; }
+  hide(botMatchBtn);
 }
 
 // 매칭 완료 처리 (user 채널의 'matched' 이벤트 또는 enqueue 즉시 응답)
@@ -291,6 +299,7 @@ async function unsubscribeUserChannel() {
 
 // 매칭 시작
 startMatchBtn.addEventListener('click', async () => {
+  endBotMode();
   setMatchMsg('');
   startMatchBtn.disabled = true;
   await subscribeUserChannel(currentUid);
@@ -360,6 +369,16 @@ let countdownTimer = null;  // 카운트다운 인터벌
 let resolveFallback = null; // 마감 후 결과 폴백 재조회 타이머
 let gameFinished = false;
 let amP1 = false;           // 내가 player1 인지 (스코어 매핑용)
+
+// ---- 봇전(로컬 전용, 서버/전적 미반영) 상태 ----
+let botMode = false;
+let botMeWins = 0, botOppWins = 0, botRound = 1;
+let botDeadlineTimer = null;
+const BOT_NAME = '🤖 연습봇';
+const RPS_LIST = ['rock', 'scissors', 'paper'];
+function beats(a, b) { // a 가 b 를 이기면 true
+  return (a==='rock'&&b==='scissors')||(a==='scissors'&&b==='paper')||(a==='paper'&&b==='rock');
+}
 
 // 매치 스코어를 내 관점(me:opp)으로 변환해 표시
 function renderScore(p1w, p2w, roundNo) {
@@ -488,6 +507,7 @@ function startCountdown(deadlineMs) {
     if (remain <= 0) {
       clearInterval(countdownTimer); countdownTimer = null;
       countdownEl.classList.remove('urgent');
+      if (botMode) return;   // 봇전은 botDeadlineTimer 가 마감 처리
       disableChoices();
       setPlayMsg('시간 종료! 결과를 집계 중...', '');
       // cron 이 곧 void/승패 처리 → resolved 가 온다. 안전망으로 폴백 재조회.
@@ -541,6 +561,10 @@ choicesWrap.querySelectorAll('.choice').forEach(btn => {
   btn.addEventListener('click', async () => {
     if (myChoice || gameFinished) return;
     const choice = btn.dataset.choice;
+
+    // 봇전은 로컬 처리
+    if (botMode) { botSubmit(choice); return; }
+
     disableChoices();
     markMySelection(choice, true);
     myChoice = choice;
@@ -613,16 +637,22 @@ async function onRoundResolved(payload) {
     return;
   }
 
-  // 매치 진행 중 → 라운드 결과 잠깐 보여주고 다음 라운드 자동 시작
+  // 매치 진행 중 → 라운드 결과 화면을 제대로 보여주고 다음 라운드 자동 시작
   const roundWinMe = (payload.result === 'p1_win' && amP1) || (payload.result === 'p2_win' && !amP1);
-  const roundMsg =
-    payload.result === 'draw' ? '이번 라운드 무승부 — 다시!' :
-    payload.result === 'void' ? '양쪽 미선택 — 다시!' :
-    roundWinMe ? '이번 라운드 승리!' : '이번 라운드 패배';
-  const meEmoji  = mv[currentUid] ? CHOICE_EMOJI[mv[currentUid]] : '✕';
-  const oppEmoji = mv[oppId]      ? CHOICE_EMOJI[mv[oppId]]      : '✕';
-  setPlayMsg(`${roundMsg}  (${meEmoji} vs ${oppEmoji})  ·  다음 라운드로...`);
-  disableChoices();
+  const outcome =
+    payload.result === 'draw' ? 'draw' :
+    payload.result === 'void' ? 'void' :
+    roundWinMe ? 'win' : 'lose';
+  const nicks = await fetchNicknames([currentUid, oppId]);
+  showRoundResult({
+    meName: nicks[currentUid], oppName: nicks[oppId],
+    meEmoji: mv[currentUid] ? CHOICE_EMOJI[mv[currentUid]] : '✕',
+    oppEmoji: mv[oppId] ? CHOICE_EMOJI[mv[oppId]] : '✕',
+    outcome,
+    meW: amP1 ? p1w : p2w, oppW: amP1 ? p2w : p1w,
+    roundNo: payload.round_no || gameRow?.round_no || 1,
+    note: '다음 라운드로 넘어갑니다...',
+  });
 
   const nextId = payload.next_game_id;
   setTimeout(async () => {
@@ -631,14 +661,35 @@ async function onRoundResolved(payload) {
       activeGameId = nextId;
       await startGame(nextId);   // 다음 라운드 자동 시작
     } else {
-      // next_game_id 를 못 받았으면 내 활성 게임 재조회로 복구
       await checkExistingGame();
     }
-  }, 2500);
+  }, 3000);
+}
+
+// 라운드 결과 화면 (매치 진행 중 각 라운드) — result 뷰 재사용, 자동 전환
+// outcome: 'win' | 'lose' | 'draw' | 'void'
+function showRoundResult({ meName: mN, oppName: oN, meEmoji, oppEmoji, outcome, meW, oppW, roundNo, note }) {
+  clearGameTimers();
+  $('rMeName').textContent  = mN || '나';
+  $('rOppName').textContent = oN || '상대';
+  $('rMePick').textContent  = meEmoji || '✕';
+  $('rOppPick').textContent = oppEmoji || '✕';
+  const banner = $('resultBanner');
+  banner.className = 'result-banner';
+  if (outcome === 'win')       { banner.textContent = `${roundNo}라운드 승리!`; banner.classList.add('win'); }
+  else if (outcome === 'lose') { banner.textContent = `${roundNo}라운드 패배`; banner.classList.add('lose'); }
+  else if (outcome === 'draw') { banner.textContent = `${roundNo}라운드 무승부`; banner.classList.add('draw'); }
+  else                         { banner.textContent = `${roundNo}라운드 무효`; banner.classList.add('void'); }
+  $('resultStreak').innerHTML =
+    `현재 스코어 <b>${meW}</b> : <b>${oppW}</b>` + (note ? `<br>${note}` : '');
+  // 라운드 결과 화면에선 '다시 매칭' 버튼 숨김 (자동으로 다음 라운드 진행)
+  rematchBtn.classList.add('hidden');
+  showGameView('result');
 }
 
 // 매치 최종 결과 화면
 async function showMatchResult({ meW, oppW, mvMe, mvOpp, iWon, oppId }) {
+  rematchBtn.classList.remove('hidden');   // 매치 끝나면 다시 매칭 버튼 복구
   clearGameTimers();
   const nicks = await fetchNicknames([currentUid, oppId]);
   $('rMeName').textContent  = nicks[currentUid] || '나';
@@ -657,6 +708,7 @@ async function showMatchResult({ meW, oppW, mvMe, mvOpp, iWon, oppId }) {
 // 새로고침 등으로 끝난 게임 복구 시 (단일 라운드 게임 행 기준) 결과 표시
 async function showResult(g) {
   clearGameTimers();
+  rematchBtn.classList.remove('hidden');
   const oppId = (g.player1 === currentUid) ? g.player2 : g.player1;
   const nicks = await fetchNicknames([g.player1, g.player2]);
   $('rMeName').textContent  = nicks[currentUid] || '나';
@@ -691,11 +743,136 @@ function streakText() {
 
 // 다시 매칭
 rematchBtn.addEventListener('click', async () => {
+  endBotMode();
   await unsubscribeGameChannel();
   activeGameId = null; gameRow = null; myChoice = null; gameFinished = false; roundHandling = false;
   showGameView('idle');
   setMatchMsg('');
 });
+
+// =============================================================
+// 봇전 (완전 로컬, 서버·전적 미반영) — 3판 2선승, 봇 선택 완전 랜덤
+// =============================================================
+botMatchBtn.addEventListener('click', async () => {
+  botMatchBtn.disabled = true;
+  // 서버 매칭 대기열에서 빠진다 (이미 매칭됐으면 그 게임으로 감)
+  const { data } = await supabase.rpc('cancel_match');
+  botMatchBtn.disabled = false;
+  if (data === 'already_matched') {   // 방금 실제 상대와 매칭됨 → 그쪽 우선
+    setWaitMsg(''); stopWaitTimer();
+    await checkExistingGame();
+    return;
+  }
+  startBotMatch();
+});
+
+function clearBotTimers() {
+  if (botDeadlineTimer) { clearTimeout(botDeadlineTimer); botDeadlineTimer = null; }
+}
+
+function startBotMatch() {
+  // 서버 게임/채널 정리하고 로컬 봇 모드로 전환
+  stopWaitTimer();
+  clearGameTimers();
+  unsubscribeGameChannel();
+  activeGameId = null; gameRow = null;
+  botMode = true;
+  botMeWins = 0; botOppWins = 0; botRound = 1;
+  gameFinished = false; roundHandling = false;
+  amP1 = true; // 내가 p1 관점
+  meName.textContent = $('userNick').textContent || '나';
+  oppName.textContent = BOT_NAME;
+  startBotRound();
+}
+
+function startBotRound() {
+  clearBotTimers();
+  myChoice = null;
+  renderScore(botMeWins, botOppWins, botRound);
+  resetChoices();
+  oppStatus.textContent = '선택 대기';
+  oppStatus.classList.remove('done');
+  setPlayMsg('연습 경기 · 전적에 반영되지 않습니다.');
+  showGameView('playing');
+  // 봇전은 서버 deadline 이 없으니 로컬 15초
+  const deadline = Date.now() + 15000;
+  startCountdown(deadline);   // 0 되면 scheduleResolveFallback 호출되지만 botMode 에선 무시됨
+  // 로컬 마감 처리: 15초 내 미선택 시 패 처리
+  botDeadlineTimer = setTimeout(() => {
+    if (!myChoice && botMode && !gameFinished) botSubmit(null); // 미선택
+  }, 15000);
+}
+
+// 봇전 선택 제출 (로컬 판정)
+function botSubmit(choice) {
+  if (gameFinished) return;
+  clearBotTimers();
+  if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+  myChoice = choice || '(none)';
+  if (choice) markMySelection(choice, true); else disableChoices();
+  oppStatus.textContent = '선택 완료'; oppStatus.classList.add('done');
+
+  const botChoice = RPS_LIST[Math.floor(Math.random() * 3)];
+
+  // 라운드 판정
+  const meEmoji = choice ? CHOICE_EMOJI[choice] : '✕', oppEmoji = CHOICE_EMOJI[botChoice];
+  let outcome;
+  const draw = choice && (choice === botChoice);
+  if (!choice)                     { botOppWins += 1; outcome = 'void'; }
+  else if (choice === botChoice)   { outcome = 'draw'; }
+  else if (beats(choice, botChoice)) { botMeWins += 1; outcome = 'win'; }
+  else                             { botOppWins += 1; outcome = 'lose'; }
+
+  const matchOver = (botMeWins >= 2 || botOppWins >= 2);
+  const roundNoNow = botRound;
+
+  if (matchOver) {
+    gameFinished = true;
+    renderScore(botMeWins, botOppWins, botRound);
+    // 마지막 라운드 결과를 잠깐 보여준 뒤 매치 결과
+    showRoundResult({
+      meName: $('userNick').textContent || '나', oppName: BOT_NAME,
+      meEmoji, oppEmoji, outcome,
+      meW: botMeWins, oppW: botOppWins, roundNo: roundNoNow,
+      note: '연습 경기 · 전적 미반영',
+    });
+    setTimeout(() => showBotResult(choice, botChoice), 2200);
+    return;
+  }
+
+  // 다음 라운드 (무승부면 라운드 번호 유지, 승부나면 +1)
+  if (!draw) botRound += 1;
+  renderScore(botMeWins, botOppWins, botRound);
+  showRoundResult({
+    meName: $('userNick').textContent || '나', oppName: BOT_NAME,
+    meEmoji, oppEmoji, outcome,
+    meW: botMeWins, oppW: botOppWins, roundNo: roundNoNow,
+    note: '다음 라운드로 넘어갑니다... · 전적 미반영',
+  });
+  setTimeout(() => { if (botMode && !gameFinished) startBotRound(); }, 3000);
+}
+
+function showBotResult(myLast, botLast) {
+  clearBotTimers();
+  rematchBtn.classList.remove('hidden');   // 매치 끝나면 다시 매칭 버튼 복구
+  $('rMeName').textContent  = $('userNick').textContent || '나';
+  $('rOppName').textContent = BOT_NAME;
+  $('rMePick').textContent  = myLast ? CHOICE_EMOJI[myLast] : '✕';
+  $('rOppPick').textContent = CHOICE_EMOJI[botLast] || '✕';
+  const iWon = botMeWins >= 2;
+  const banner = $('resultBanner');
+  banner.className = 'result-banner';
+  if (iWon) { banner.textContent = `🎉 연습 승리! (${botMeWins} : ${botOppWins})`; banner.classList.add('win'); }
+  else      { banner.textContent = `연습 패배 (${botMeWins} : ${botOppWins})`; banner.classList.add('lose'); }
+  $('resultStreak').textContent = '연습 경기 · 전적에 반영되지 않습니다.';
+  showGameView('result');
+}
+
+function endBotMode() {
+  botMode = false;
+  clearBotTimers();
+  botMeWins = 0; botOppWins = 0; botRound = 1;
+}
 
 // 내 활성 게임 조회 → 있으면 playing 으로 복원 (새로고침/즉시매칭 대비)
 async function checkExistingGame() {
@@ -727,6 +904,7 @@ async function initMatchForUser(uid) {
 async function teardownMatch() {
   stopWaitTimer();
   clearGameTimers();
+  endBotMode();
   await unsubscribeUserChannel();
   await unsubscribeGameChannel();
   currentUid = null;
